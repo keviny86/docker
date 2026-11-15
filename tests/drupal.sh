@@ -34,7 +34,15 @@ for _ in $(seq 1 60); do
 done
 check "composer create-project drupal/recommended-project:$drupal" \
     as_root composer create-project "drupal/recommended-project:$drupal" . --no-interaction --no-progress
-check "composer require drush/drush" as_root composer require drush/drush --no-interaction --no-progress
+# Robo 5.2 calls Application::addCommand(), added in Symfony Console 7.4.
+# Drupal 10 is still on Symfony 6.4, where that method does not exist.
+if [ "$drupal" = "^10" ]; then
+    check "composer require drush/drush" \
+        as_root composer require drush/drush 'consolidation/robo:5.1.*' --no-interaction --no-progress
+else
+    check "composer require drush/drush" \
+        as_root composer require drush/drush --no-interaction --no-progress
+fi
 check "drush site:install" as_root drush site:install minimal -y --site-name=Test \
     --db-url=mysql://drupal:drupal@database/drupal
 as_root chown -R www-data:www-data web/sites/default/files
