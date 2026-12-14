@@ -2,9 +2,10 @@ name: Build and push docker images
 
 on:
   workflow_dispatch:
-  # Weekly rebuild for security updates (paused after 60 days without repo activity).
+  # Daily check. Only rebuilds PHP versions whose PHP or Apache version changed
+  # (paused after 60 days without repo activity).
   schedule:
-    - cron: '18 21 * * 6'
+    - cron: '18 21 * * *'
       timezone: Europe/Stockholm
   push:
     branches:
@@ -38,15 +39,56 @@ jobs:
     - name: Lint
       run: tests/lint.sh
 
+  # Finds the PHP versions to build. Scheduled runs only pick versions whose PHP or
+  # Apache version differs from the published image; other events build all of them.
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.versions.outputs.matrix }}
+      count: ${{ steps.versions.outputs.count }}
+    steps:
+    - name: Find PHP versions to build
+      id: versions
+      env:
+        EVENT: ${{ github.event_name }}
+      run: |
+        set -euo pipefail
+        include='[]'
+        for php in 8.2 8.3 8.4 8.5; do
+          base_image="php:${php}-apache-trixie"
+          docker pull -q "$base_image" >/dev/null
+
+          # Versions of the base image, read from the image itself
+          php_version=$(docker run --rm --entrypoint php "$base_image" -r 'echo PHP_VERSION;')
+          apache_version=$(docker run --rm --entrypoint apache2 "$base_image" -v | awk -F'[/ ]' '/Server version/ {print $4}')
+          base="php=${php_version} apache=${apache_version}"
+
+          if [ "$EVENT" = "schedule" ]; then
+            # Versions recorded as a label when the published image was pushed
+            published=$(docker pull -q "keviny86/drupal:php-${php}-apache" >/dev/null 2>&1 \
+              && docker inspect --format '{{ index .Config.Labels "com.keviny86.base-versions" }}' "keviny86/drupal:php-${php}-apache") || published=""
+            if [ "$published" = "$base" ]; then
+              echo "PHP ${php}: unchanged (${base}), skipping"
+              continue
+            fi
+          fi
+
+          echo "PHP ${php}: building (${base})"
+          include=$(jq -c --arg php "$php" --arg base "$base" '. + [{php: $php, base: $base}]' <<<"$include")
+        done
+
+        echo "matrix=$(jq -c '{include: .}' <<<"$include")" >> "$GITHUB_OUTPUT"
+        echo "count=$(jq length <<<"$include")" >> "$GITHUB_OUTPUT"
+
   # Builds, tests and pushes each PHP version
   build:
-    needs: lint
+    needs: [lint, check]
+    if: needs.check.outputs.count != '0'
     runs-on: ubuntu-latest
     strategy:
       # Still publish the other images if one fails
       fail-fast: false
-      matrix:
-        php: ['8.2', '8.3', '8.4', '8.5']
+      matrix: ${{ fromJson(needs.check.outputs.matrix) }}
     env:
       IMAGE: keviny86/drupal:php-${{ matrix.php }}-apache
 
@@ -126,6 +168,9 @@ jobs:
         build-args: PHP_VERSION=${{ matrix.php }}
         platforms: linux/amd64,linux/arm64
         push: true
+        # Read by the check job to see whether PHP or Apache has changed since this push
+        labels: |
+          com.keviny86.base-versions=${{ matrix.base }}
         # Annotations aren't inherited by site images, unlike labels
         annotations: |
           index:org.opencontainers.image.source=https://github.com/${{ github.repository }}
